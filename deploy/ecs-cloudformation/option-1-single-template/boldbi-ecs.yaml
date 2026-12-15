@@ -1,0 +1,1688 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Bold Reports multi-container on ECS Fargate with an Application Load Balancer, all in one template."
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: "VPC for the load balancer, ECS tasks and database access."
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: "Two public subnets in different Availability Zones for the load balancer."
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: "Two private subnets in different Availability Zones for the ECS tasks."
+  CertificateArn:
+    Type: String
+    Description: "ARN of an ACM certificate in this region that covers ApplicationDomain."
+  ImageTag:
+    Type: String
+    Default: "17.3.14"
+    Description: "Bold Reports image tag used by every service."
+  ApplicationDomain:
+    Type: String
+    Description: "Public host name, for example reports.example.com (no https://)."
+  DesiredCount:
+    Type: Number
+    Default: 1
+    Description: "Number of tasks per service."
+  BucketName:
+    Type: String
+    Description: "S3 bucket used for Bold Reports storage."
+  RootFolderName:
+    Type: String
+    Description: "Root folder name inside the S3 bucket."
+  DbType:
+    Type: String
+    Description: "Database engine."
+    AllowedValues: ["postgresql", "mysql", "mssql"]
+  DbHost:
+    Type: String
+    Description: "Database host name or endpoint."
+  DbPort:
+    Type: String
+    Description: "Database port, for example 5432 for PostgreSQL."
+  DbName:
+    Type: String
+    Description: "Database name for Bold Reports data."
+  DbUser:
+    Type: String
+    Description: "Database user name."
+  DbMaintenanceDb:
+    Type: String
+    Description: "Maintenance database name (PostgreSQL)."
+  UserEmail:
+    Type: String
+    Description: "Email address of the first Bold Reports administrator."
+  SecretArn:
+    Type: String
+    Description: "Secrets Manager secret ARN with keys BOLD_SERVICES_AWS_ACCESS_KEY_ID, BOLD_SERVICES_AWS_SECRET_ACCESS_KEY, BOLD_SERVICES_DB_PASSWORD and BOLD_SERVICES_USER_PASSWORD."
+
+Resources:
+  ServiceNamespace:
+    Type: AWS::ServiceDiscovery::HttpNamespace
+    Properties:
+      Name: boldbi
+      Description: Service Connect namespace for Bold Reports internal service names
+
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: boldbi
+      ServiceConnectDefaults:
+        Namespace: !GetAtt ServiceNamespace.Arn
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/boldbi
+      RetentionInDays: 30
+
+  EcsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-boldbi-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref SecretArn
+
+  EcsTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Bold Reports public load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  ServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Bold Reports ECS services
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  ServiceSelfIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ServiceSecurityGroup
+      IpProtocol: "-1"
+      SourceSecurityGroupId: !Ref ServiceSecurityGroup
+
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: boldbi
+      Type: application
+      Scheme: internet-facing
+      Subnets: !Ref PublicSubnetIds
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: "300"
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig:
+            Protocol: HTTPS
+            Port: "443"
+            StatusCode: HTTP_301
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref IdpWebTargetGroup
+
+  IdpWebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health-check
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  IdApiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health-check
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  IdpUmsTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health-check
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  BiWebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health-check
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  BiApiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health-check
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  BiJobsTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health-check
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  BiDesignerTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health-check
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  BoldEtlTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health-check
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  BiAiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 8080
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health-check
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  BoldbiMcpServerTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health-check
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  IdApiListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 50
+      Conditions:
+        - Field: path-pattern
+          Values: ["/api*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref IdApiTargetGroup
+
+  IdpUmsListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 60
+      Conditions:
+        - Field: path-pattern
+          Values: ["/ums*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref IdpUmsTargetGroup
+
+  BiWebListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 40
+      Conditions:
+        - Field: path-pattern
+          Values: ["/bi*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BiWebTargetGroup
+
+  BiApiListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          Values: ["/bi/api*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BiApiTargetGroup
+
+  BiJobsListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          Values: ["/bi/jobs*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BiJobsTargetGroup
+
+  BiDesignerListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 30
+      Conditions:
+        - Field: path-pattern
+          Values: ["/bi/designer*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BiDesignerTargetGroup
+
+  BoldEtlListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 70
+      Conditions:
+        - Field: path-pattern
+          Values: ["/etlservice*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BoldEtlTargetGroup
+
+  BiAiListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 80
+      Conditions:
+        - Field: path-pattern
+          Values: ["/aiservice*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BiAiTargetGroup
+
+  BoldbiMcpServerListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 90
+      Conditions:
+        - Field: path-pattern
+          Values: ["/mcp*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BoldbiMcpServerTargetGroup
+
+  IdpWebTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: boldbi-idp-web
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: idp-web
+          Image: !Sub "syncfusion/bold-identity:${ImageTag}"
+          Cpu: 512
+          Memory: 1024
+          Essential: true
+          PortMappings:
+            - ContainerPort: 80
+              HostPort: 80
+              Protocol: tcp
+              Name: idp-web
+              AppProtocol: http
+          Environment:
+            - Name: BI_DESIGNER_HELPER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer/helper"
+            - Name: BI_DESIGNER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer"
+            - Name: BOLD_SERVICES_STORAGETYPE
+              Value: "3"
+            - Name: BI_JOBS_SERVICE_URL
+              Value: "http://bi-jobs-service:6006/bi/jobs"
+            - Name: BOLD_SERVICES_PV_USED
+              Value: "false"
+            - Name: BI_WEB_SERVICE_URL
+              Value: "http://bi-web-service:6004/bi"
+            - Name: BOLD_AI_SERVICE_URL
+              Value: "http://bold-ai-service:6010/aiservice"
+            - Name: APP_BASE_URL
+              Value: !Sub "https://${ApplicationDomain}"
+            - Name: BOLD_SERVICES_HOSTING_ENVIRONMENT
+              Value: "docker"
+            - Name: BI_API_SERVICE_URL
+              Value: "http://bi-api-service:6005/bi/api"
+            - Name: BOLD_SERVICES_AMAZON_BUCKET_NAME
+              Value: !Ref BucketName
+            - Name: ID_API_SERVICE_URL
+              Value: "http://id-api-service:6001/api"
+            - Name: BOLD_ETL_SERVICE_URL
+              Value: "http://bold-etl-service:6009"
+            - Name: BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME
+              Value: !Ref RootFolderName
+            - Name: ID_WEB_SERVICE_URL
+              Value: "http://id-web-service:6000"
+            - Name: BOLD_ETL_BLAZOR_SERVICE_URL
+              Value: "http://bold-etl-service:6009/framework/blazor.server.js"
+            - Name: BOLD_SERVICES_AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: ID_UMS_SERVICE_URL
+              Value: "http://id-ums-service:6002/ums"
+            - Name: MCP_SERVICE_URL
+              Value: "http://bold-mcp-service:6011/mcp"
+          Secrets:
+            - Name: BOLD_SERVICES_AWS_SECRET_ACCESS_KEY
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_SECRET_ACCESS_KEY::"
+            - Name: BOLD_SERVICES_AWS_ACCESS_KEY_ID
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_ACCESS_KEY_ID::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/boldbi
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: idp-web
+          HealthCheck:
+            Command:
+              - "CMD-SHELL"
+              - "curl -f http://localhost:80/health-check || exit 1"
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+  IdpWebService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - IdApiListenerRule
+      - IdpUmsListenerRule
+      - BiWebListenerRule
+      - BiApiListenerRule
+      - BiJobsListenerRule
+      - BiDesignerListenerRule
+      - BoldEtlListenerRule
+      - BiAiListenerRule
+      - BoldbiMcpServerListenerRule
+    Properties:
+      Cluster: !Ref EcsCluster
+      ServiceName: boldbi-idp-web
+      TaskDefinition: !Ref IdpWebTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+      LoadBalancers:
+        - ContainerName: idp-web
+          ContainerPort: 80
+          TargetGroupArn: !Ref IdpWebTargetGroup
+      HealthCheckGracePeriodSeconds: 120
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceNamespace.Arn
+        Services:
+          - PortName: idp-web
+            DiscoveryName: id-web-service
+            ClientAliases:
+              - Port: 6000
+                DnsName: id-web-service
+
+  IdApiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: boldbi-id-api
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: id-api
+          Image: !Sub "syncfusion/bold-identity-api:${ImageTag}"
+          Cpu: 512
+          Memory: 1024
+          Essential: true
+          PortMappings:
+            - ContainerPort: 80
+              HostPort: 80
+              Protocol: tcp
+              Name: id-api
+              AppProtocol: http
+          Environment:
+            - Name: BI_DESIGNER_HELPER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer/helper"
+            - Name: BI_DESIGNER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer"
+            - Name: BOLD_SERVICES_STORAGETYPE
+              Value: "3"
+            - Name: BI_JOBS_SERVICE_URL
+              Value: "http://bi-jobs-service:6006/bi/jobs"
+            - Name: BOLD_SERVICES_PV_USED
+              Value: "false"
+            - Name: BI_WEB_SERVICE_URL
+              Value: "http://bi-web-service:6004/bi"
+            - Name: BOLD_AI_SERVICE_URL
+              Value: "http://bold-ai-service:6010/aiservice"
+            - Name: APP_BASE_URL
+              Value: !Sub "https://${ApplicationDomain}"
+            - Name: BOLD_SERVICES_HOSTING_ENVIRONMENT
+              Value: "docker"
+            - Name: BI_API_SERVICE_URL
+              Value: "http://bi-api-service:6005/bi/api"
+            - Name: BOLD_SERVICES_AMAZON_BUCKET_NAME
+              Value: !Ref BucketName
+            - Name: ID_API_SERVICE_URL
+              Value: "http://id-api-service:6001/api"
+            - Name: BOLD_ETL_SERVICE_URL
+              Value: "http://bold-etl-service:6009"
+            - Name: BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME
+              Value: !Ref RootFolderName
+            - Name: ID_WEB_SERVICE_URL
+              Value: "http://id-web-service:6000"
+            - Name: BOLD_ETL_BLAZOR_SERVICE_URL
+              Value: "http://bold-etl-service:6009/framework/blazor.server.js"
+            - Name: BOLD_SERVICES_AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: ID_UMS_SERVICE_URL
+              Value: "http://id-ums-service:6002/ums"
+            - Name: MCP_SERVICE_URL
+              Value: "http://bold-mcp-service:6011/mcp"
+          Secrets:
+            - Name: BOLD_SERVICES_AWS_SECRET_ACCESS_KEY
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_SECRET_ACCESS_KEY::"
+            - Name: BOLD_SERVICES_AWS_ACCESS_KEY_ID
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_ACCESS_KEY_ID::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/boldbi
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: id-api
+          HealthCheck:
+            Command:
+              - "CMD-SHELL"
+              - "curl -f http://localhost:80/health-check || exit 1"
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+  IdApiService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - IdApiListenerRule
+      - IdpUmsListenerRule
+      - BiWebListenerRule
+      - BiApiListenerRule
+      - BiJobsListenerRule
+      - BiDesignerListenerRule
+      - BoldEtlListenerRule
+      - BiAiListenerRule
+      - BoldbiMcpServerListenerRule
+    Properties:
+      Cluster: !Ref EcsCluster
+      ServiceName: boldbi-id-api
+      TaskDefinition: !Ref IdApiTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+      LoadBalancers:
+        - ContainerName: id-api
+          ContainerPort: 80
+          TargetGroupArn: !Ref IdApiTargetGroup
+      HealthCheckGracePeriodSeconds: 120
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceNamespace.Arn
+        Services:
+          - PortName: id-api
+            DiscoveryName: id-api-service
+            ClientAliases:
+              - Port: 6001
+                DnsName: id-api-service
+
+  IdpUmsTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: boldbi-idp-ums
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: idp-ums
+          Image: !Sub "syncfusion/bold-ums:${ImageTag}"
+          Cpu: 512
+          Memory: 1024
+          Essential: true
+          PortMappings:
+            - ContainerPort: 80
+              HostPort: 80
+              Protocol: tcp
+              Name: idp-ums
+              AppProtocol: http
+          Environment:
+            - Name: BOLD_SERVICES_DB_TYPE
+              Value: !Ref DbType
+            - Name: BOLD_SERVICES_PV_USED
+              Value: "false"
+            - Name: BI_DESIGNER_HELPER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer/helper"
+            - Name: BOLD_SERVICES_DB_PORT
+              Value: !Ref DbPort
+            - Name: BOLD_SERVICES_USER_EMAIL
+              Value: !Ref UserEmail
+            - Name: BOLD_SERVICES_POSTGRESQL_MAINTENANCE_DB
+              Value: !Ref DbMaintenanceDb
+            - Name: BI_DESIGNER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer"
+            - Name: BOLD_SERVICES_DB_HOST
+              Value: !Ref DbHost
+            - Name: BOLD_SERVICES_STORAGETYPE
+              Value: "3"
+            - Name: BI_JOBS_SERVICE_URL
+              Value: "http://bi-jobs-service:6006/bi/jobs"
+            - Name: BI_WEB_SERVICE_URL
+              Value: "http://bi-web-service:6004/bi"
+            - Name: BOLD_AI_SERVICE_URL
+              Value: "http://bold-ai-service:6010/aiservice"
+            - Name: APP_BASE_URL
+              Value: !Sub "https://${ApplicationDomain}"
+            - Name: BOLD_SERVICES_HOSTING_ENVIRONMENT
+              Value: "docker"
+            - Name: BI_API_SERVICE_URL
+              Value: "http://bi-api-service:6005/bi/api"
+            - Name: BOLD_SERVICES_AMAZON_BUCKET_NAME
+              Value: !Ref BucketName
+            - Name: ID_API_SERVICE_URL
+              Value: "http://id-api-service:6001/api"
+            - Name: BOLD_ETL_SERVICE_URL
+              Value: "http://bold-etl-service:6009"
+            - Name: BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME
+              Value: !Ref RootFolderName
+            - Name: ID_WEB_SERVICE_URL
+              Value: "http://id-web-service:6000"
+            - Name: BOLD_ETL_BLAZOR_SERVICE_URL
+              Value: "http://bold-etl-service:6009/framework/blazor.server.js"
+            - Name: BOLD_SERVICES_DB_USER
+              Value: !Ref DbUser
+            - Name: BOLD_SERVICES_DB_NAME
+              Value: !Ref DbName
+            - Name: BOLD_SERVICES_AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: ID_UMS_SERVICE_URL
+              Value: "http://id-ums-service:6002/ums"
+            - Name: MCP_SERVICE_URL
+              Value: "http://bold-mcp-service:6011/mcp"
+          Secrets:
+            - Name: BOLD_SERVICES_USER_PASSWORD
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_USER_PASSWORD::"
+            - Name: BOLD_SERVICES_DB_PASSWORD
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_DB_PASSWORD::"
+            - Name: BOLD_SERVICES_AWS_SECRET_ACCESS_KEY
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_SECRET_ACCESS_KEY::"
+            - Name: BOLD_SERVICES_AWS_ACCESS_KEY_ID
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_ACCESS_KEY_ID::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/boldbi
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: idp-ums
+          HealthCheck:
+            Command:
+              - "CMD-SHELL"
+              - "curl -f http://localhost:80/health-check || exit 1"
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+  IdpUmsService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - IdApiListenerRule
+      - IdpUmsListenerRule
+      - BiWebListenerRule
+      - BiApiListenerRule
+      - BiJobsListenerRule
+      - BiDesignerListenerRule
+      - BoldEtlListenerRule
+      - BiAiListenerRule
+      - BoldbiMcpServerListenerRule
+    Properties:
+      Cluster: !Ref EcsCluster
+      ServiceName: boldbi-idp-ums
+      TaskDefinition: !Ref IdpUmsTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+      LoadBalancers:
+        - ContainerName: idp-ums
+          ContainerPort: 80
+          TargetGroupArn: !Ref IdpUmsTargetGroup
+      HealthCheckGracePeriodSeconds: 120
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceNamespace.Arn
+        Services:
+          - PortName: idp-ums
+            DiscoveryName: id-ums-service
+            ClientAliases:
+              - Port: 6002
+                DnsName: id-ums-service
+
+  BiWebTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: boldbi-bi-web
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: bi-web
+          Image: !Sub "syncfusion/boldbi-server:${ImageTag}"
+          Cpu: 512
+          Memory: 1024
+          Essential: true
+          PortMappings:
+            - ContainerPort: 80
+              HostPort: 80
+              Protocol: tcp
+              Name: bi-web
+              AppProtocol: http
+          Environment:
+            - Name: BI_DESIGNER_HELPER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer/helper"
+            - Name: BI_DESIGNER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer"
+            - Name: BOLD_SERVICES_STORAGETYPE
+              Value: "3"
+            - Name: BI_JOBS_SERVICE_URL
+              Value: "http://bi-jobs-service:6006/bi/jobs"
+            - Name: BOLD_SERVICES_PV_USED
+              Value: "false"
+            - Name: BI_WEB_SERVICE_URL
+              Value: "http://bi-web-service:6004/bi"
+            - Name: BOLD_AI_SERVICE_URL
+              Value: "http://bold-ai-service:6010/aiservice"
+            - Name: APP_BASE_URL
+              Value: !Sub "https://${ApplicationDomain}"
+            - Name: BOLD_SERVICES_HOSTING_ENVIRONMENT
+              Value: "docker"
+            - Name: BI_API_SERVICE_URL
+              Value: "http://bi-api-service:6005/bi/api"
+            - Name: BOLD_SERVICES_AMAZON_BUCKET_NAME
+              Value: !Ref BucketName
+            - Name: ID_API_SERVICE_URL
+              Value: "http://id-api-service:6001/api"
+            - Name: BOLD_ETL_SERVICE_URL
+              Value: "http://bold-etl-service:6009"
+            - Name: BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME
+              Value: !Ref RootFolderName
+            - Name: ID_WEB_SERVICE_URL
+              Value: "http://id-web-service:6000"
+            - Name: BOLD_ETL_BLAZOR_SERVICE_URL
+              Value: "http://bold-etl-service:6009/framework/blazor.server.js"
+            - Name: BOLD_SERVICES_AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: ID_UMS_SERVICE_URL
+              Value: "http://id-ums-service:6002/ums"
+            - Name: MCP_SERVICE_URL
+              Value: "http://bold-mcp-service:6011/mcp"
+          Secrets:
+            - Name: BOLD_SERVICES_AWS_SECRET_ACCESS_KEY
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_SECRET_ACCESS_KEY::"
+            - Name: BOLD_SERVICES_AWS_ACCESS_KEY_ID
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_ACCESS_KEY_ID::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/boldbi
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: bi-web
+          HealthCheck:
+            Command:
+              - "CMD-SHELL"
+              - "curl -f http://localhost:80/health-check || exit 1"
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+  BiWebService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - IdApiListenerRule
+      - IdpUmsListenerRule
+      - BiWebListenerRule
+      - BiApiListenerRule
+      - BiJobsListenerRule
+      - BiDesignerListenerRule
+      - BoldEtlListenerRule
+      - BiAiListenerRule
+      - BoldbiMcpServerListenerRule
+    Properties:
+      Cluster: !Ref EcsCluster
+      ServiceName: boldbi-bi-web
+      TaskDefinition: !Ref BiWebTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+      LoadBalancers:
+        - ContainerName: bi-web
+          ContainerPort: 80
+          TargetGroupArn: !Ref BiWebTargetGroup
+      HealthCheckGracePeriodSeconds: 120
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceNamespace.Arn
+        Services:
+          - PortName: bi-web
+            DiscoveryName: bi-web-service
+            ClientAliases:
+              - Port: 6004
+                DnsName: bi-web-service
+
+  BiApiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: boldbi-bi-api
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: bi-api
+          Image: !Sub "syncfusion/boldbi-server-api:${ImageTag}"
+          Cpu: 512
+          Memory: 1024
+          Essential: true
+          PortMappings:
+            - ContainerPort: 80
+              HostPort: 80
+              Protocol: tcp
+              Name: bi-api
+              AppProtocol: http
+          Environment:
+            - Name: BI_DESIGNER_HELPER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer/helper"
+            - Name: BI_DESIGNER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer"
+            - Name: BOLD_SERVICES_STORAGETYPE
+              Value: "3"
+            - Name: BI_JOBS_SERVICE_URL
+              Value: "http://bi-jobs-service:6006/bi/jobs"
+            - Name: BOLD_SERVICES_PV_USED
+              Value: "false"
+            - Name: BI_WEB_SERVICE_URL
+              Value: "http://bi-web-service:6004/bi"
+            - Name: BOLD_AI_SERVICE_URL
+              Value: "http://bold-ai-service:6010/aiservice"
+            - Name: APP_BASE_URL
+              Value: !Sub "https://${ApplicationDomain}"
+            - Name: BOLD_SERVICES_HOSTING_ENVIRONMENT
+              Value: "docker"
+            - Name: BI_API_SERVICE_URL
+              Value: "http://bi-api-service:6005/bi/api"
+            - Name: BOLD_SERVICES_AMAZON_BUCKET_NAME
+              Value: !Ref BucketName
+            - Name: ID_API_SERVICE_URL
+              Value: "http://id-api-service:6001/api"
+            - Name: BOLD_ETL_SERVICE_URL
+              Value: "http://bold-etl-service:6009"
+            - Name: BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME
+              Value: !Ref RootFolderName
+            - Name: ID_WEB_SERVICE_URL
+              Value: "http://id-web-service:6000"
+            - Name: BOLD_ETL_BLAZOR_SERVICE_URL
+              Value: "http://bold-etl-service:6009/framework/blazor.server.js"
+            - Name: BOLD_SERVICES_AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: ID_UMS_SERVICE_URL
+              Value: "http://id-ums-service:6002/ums"
+            - Name: MCP_SERVICE_URL
+              Value: "http://bold-mcp-service:6011/mcp"
+          Secrets:
+            - Name: BOLD_SERVICES_AWS_SECRET_ACCESS_KEY
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_SECRET_ACCESS_KEY::"
+            - Name: BOLD_SERVICES_AWS_ACCESS_KEY_ID
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_ACCESS_KEY_ID::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/boldbi
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: bi-api
+          HealthCheck:
+            Command:
+              - "CMD-SHELL"
+              - "curl -f http://localhost:80/health-check || exit 1"
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+  BiApiService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - IdApiListenerRule
+      - IdpUmsListenerRule
+      - BiWebListenerRule
+      - BiApiListenerRule
+      - BiJobsListenerRule
+      - BiDesignerListenerRule
+      - BoldEtlListenerRule
+      - BiAiListenerRule
+      - BoldbiMcpServerListenerRule
+    Properties:
+      Cluster: !Ref EcsCluster
+      ServiceName: boldbi-bi-api
+      TaskDefinition: !Ref BiApiTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+      LoadBalancers:
+        - ContainerName: bi-api
+          ContainerPort: 80
+          TargetGroupArn: !Ref BiApiTargetGroup
+      HealthCheckGracePeriodSeconds: 120
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceNamespace.Arn
+        Services:
+          - PortName: bi-api
+            DiscoveryName: bi-api-service
+            ClientAliases:
+              - Port: 6005
+                DnsName: bi-api-service
+
+  BiJobsTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: boldbi-bi-jobs
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: bi-jobs
+          Image: !Sub "syncfusion/boldbi-server-jobs:${ImageTag}"
+          Cpu: 512
+          Memory: 1024
+          Essential: true
+          PortMappings:
+            - ContainerPort: 80
+              HostPort: 80
+              Protocol: tcp
+              Name: bi-jobs
+              AppProtocol: http
+          Environment:
+            - Name: BI_DESIGNER_HELPER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer/helper"
+            - Name: ID_API_SERVICE_URL
+              Value: "http://id-api-service:6001/api"
+            - Name: BOLD_ETL_SERVICE_URL
+              Value: "http://bold-etl-service:6009"
+            - Name: BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME
+              Value: !Ref RootFolderName
+            - Name: ID_WEB_SERVICE_URL
+              Value: "http://id-web-service:6000"
+            - Name: BI_DESIGNER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer"
+            - Name: BOLD_ETL_BLAZOR_SERVICE_URL
+              Value: "http://bold-etl-service:6009/framework/blazor.server.js"
+            - Name: BOLD_SERVICES_STORAGETYPE
+              Value: "3"
+            - Name: BI_JOBS_SERVICE_URL
+              Value: "http://bi-jobs-service:6006/bi/jobs"
+            - Name: BOLD_SERVICES_PV_USED
+              Value: "false"
+            - Name: BI_WEB_SERVICE_URL
+              Value: "http://bi-web-service:6004/bi"
+            - Name: BOLD_AI_SERVICE_URL
+              Value: "http://bold-ai-service:6010/aiservice"
+            - Name: BOLD_SERVICES_HOSTING_ENVIRONMENT
+              Value: "docker"
+            - Name: BOLD_SERVICES_AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: BI_API_SERVICE_URL
+              Value: "http://bi-api-service:6005/bi/api"
+            - Name: BOLD_SERVICES_AMAZON_BUCKET_NAME
+              Value: !Ref BucketName
+            - Name: ID_UMS_SERVICE_URL
+              Value: "http://id-ums-service:6002/ums"
+            - Name: MCP_SERVICE_URL
+              Value: "http://bold-mcp-service:6011/mcp"
+          Secrets:
+            - Name: BOLD_SERVICES_AWS_SECRET_ACCESS_KEY
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_SECRET_ACCESS_KEY::"
+            - Name: BOLD_SERVICES_AWS_ACCESS_KEY_ID
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_ACCESS_KEY_ID::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/boldbi
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: bi-jobs
+          HealthCheck:
+            Command:
+              - "CMD-SHELL"
+              - "curl -f http://localhost:80/health-check || exit 1"
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+  BiJobsService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - IdApiListenerRule
+      - IdpUmsListenerRule
+      - BiWebListenerRule
+      - BiApiListenerRule
+      - BiJobsListenerRule
+      - BiDesignerListenerRule
+      - BoldEtlListenerRule
+      - BiAiListenerRule
+      - BoldbiMcpServerListenerRule
+    Properties:
+      Cluster: !Ref EcsCluster
+      ServiceName: boldbi-bi-jobs
+      TaskDefinition: !Ref BiJobsTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+      LoadBalancers:
+        - ContainerName: bi-jobs
+          ContainerPort: 80
+          TargetGroupArn: !Ref BiJobsTargetGroup
+      HealthCheckGracePeriodSeconds: 120
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceNamespace.Arn
+        Services:
+          - PortName: bi-jobs
+            DiscoveryName: bi-jobs-service
+            ClientAliases:
+              - Port: 6006
+                DnsName: bi-jobs-service
+
+  BiDesignerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: boldbi-bi-designer
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: bi-designer
+          Image: !Sub "syncfusion/boldbi-designer:${ImageTag}"
+          Cpu: 512
+          Memory: 1024
+          Essential: true
+          PortMappings:
+            - ContainerPort: 80
+              HostPort: 80
+              Protocol: tcp
+              Name: bi-designer
+              AppProtocol: http
+          Environment:
+            - Name: BI_DESIGNER_HELPER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer/helper"
+            - Name: BI_DESIGNER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer"
+            - Name: BOLD_SERVICES_STORAGETYPE
+              Value: "3"
+            - Name: BI_JOBS_SERVICE_URL
+              Value: "http://bi-jobs-service:6006/bi/jobs"
+            - Name: BOLD_SERVICES_PV_USED
+              Value: "false"
+            - Name: BI_WEB_SERVICE_URL
+              Value: "http://bi-web-service:6004/bi"
+            - Name: BOLD_AI_SERVICE_URL
+              Value: "http://bold-ai-service:6010/aiservice"
+            - Name: BOLD_SERVICES_HOSTING_ENVIRONMENT
+              Value: "docker"
+            - Name: BI_API_SERVICE_URL
+              Value: "http://bi-api-service:6005/bi/api"
+            - Name: BOLD_SERVICES_AMAZON_BUCKET_NAME
+              Value: !Ref BucketName
+            - Name: INSTALL_OPTIONAL_LIBS
+              Value: "mongodb,mysql,influxdb,snowflake,oracle,clickhouse,google"
+            - Name: ID_API_SERVICE_URL
+              Value: "http://id-api-service:6001/api"
+            - Name: BOLD_ETL_SERVICE_URL
+              Value: "http://bold-etl-service:6009"
+            - Name: BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME
+              Value: !Ref RootFolderName
+            - Name: ID_WEB_SERVICE_URL
+              Value: "http://id-web-service:6000"
+            - Name: AppSettings__EnableQueryMetricsWithQueryInHAR
+              Value: "true"
+            - Name: BOLD_ETL_BLAZOR_SERVICE_URL
+              Value: "http://bold-etl-service:6009/framework/blazor.server.js"
+            - Name: AppSettings__EnableQueryMetricsInDebugFiles
+              Value: "true"
+            - Name: AppSettings__EnableQueryMetricsWithQueryInDebugFiles
+              Value: "true"
+            - Name: BOLD_SERVICES_AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: ID_UMS_SERVICE_URL
+              Value: "http://id-ums-service:6002/ums"
+            - Name: MCP_SERVICE_URL
+              Value: "http://bold-mcp-service:6011/mcp"
+          Secrets:
+            - Name: BOLD_SERVICES_AWS_SECRET_ACCESS_KEY
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_SECRET_ACCESS_KEY::"
+            - Name: BOLD_SERVICES_AWS_ACCESS_KEY_ID
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_ACCESS_KEY_ID::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/boldbi
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: bi-designer
+          HealthCheck:
+            Command:
+              - "CMD-SHELL"
+              - "curl -f http://localhost:80/health-check || exit 1"
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+  BiDesignerService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - IdApiListenerRule
+      - IdpUmsListenerRule
+      - BiWebListenerRule
+      - BiApiListenerRule
+      - BiJobsListenerRule
+      - BiDesignerListenerRule
+      - BoldEtlListenerRule
+      - BiAiListenerRule
+      - BoldbiMcpServerListenerRule
+    Properties:
+      Cluster: !Ref EcsCluster
+      ServiceName: boldbi-bi-designer
+      TaskDefinition: !Ref BiDesignerTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+      LoadBalancers:
+        - ContainerName: bi-designer
+          ContainerPort: 80
+          TargetGroupArn: !Ref BiDesignerTargetGroup
+      HealthCheckGracePeriodSeconds: 120
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceNamespace.Arn
+        Services:
+          - PortName: bi-designer
+            DiscoveryName: bi-dataservice-service
+            ClientAliases:
+              - Port: 6007
+                DnsName: bi-dataservice-service
+
+  BoldEtlTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: boldbi-bold-etl
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: bold-etl
+          Image: !Sub "syncfusion/bold-etl:${ImageTag}"
+          Cpu: 512
+          Memory: 1024
+          Essential: true
+          PortMappings:
+            - ContainerPort: 80
+              HostPort: 80
+              Protocol: tcp
+              Name: bold-etl
+              AppProtocol: http
+          Environment:
+            - Name: BI_DESIGNER_HELPER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer/helper"
+            - Name: BI_DESIGNER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer"
+            - Name: BOLD_SERVICES_STORAGETYPE
+              Value: "3"
+            - Name: BI_JOBS_SERVICE_URL
+              Value: "http://bi-jobs-service:6006/bi/jobs"
+            - Name: BOLD_SERVICES_PV_USED
+              Value: "false"
+            - Name: BI_WEB_SERVICE_URL
+              Value: "http://bi-web-service:6004/bi"
+            - Name: BOLD_AI_SERVICE_URL
+              Value: "http://bold-ai-service:6010/aiservice"
+            - Name: APP_BASE_URL
+              Value: !Sub "https://${ApplicationDomain}"
+            - Name: BOLD_SERVICES_HOSTING_ENVIRONMENT
+              Value: "docker"
+            - Name: BI_API_SERVICE_URL
+              Value: "http://bi-api-service:6005/bi/api"
+            - Name: BOLD_SERVICES_AMAZON_BUCKET_NAME
+              Value: !Ref BucketName
+            - Name: ID_API_SERVICE_URL
+              Value: "http://id-api-service:6001/api"
+            - Name: BOLD_ETL_SERVICE_URL
+              Value: "http://bold-etl-service:6009"
+            - Name: BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME
+              Value: !Ref RootFolderName
+            - Name: ID_WEB_SERVICE_URL
+              Value: "http://id-web-service:6000"
+            - Name: BOLD_ETL_BLAZOR_SERVICE_URL
+              Value: "http://bold-etl-service:6009/framework/blazor.server.js"
+            - Name: BOLD_SERVICES_AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: ID_UMS_SERVICE_URL
+              Value: "http://id-ums-service:6002/ums"
+            - Name: MCP_SERVICE_URL
+              Value: "http://bold-mcp-service:6011/mcp"
+          Secrets:
+            - Name: BOLD_SERVICES_AWS_SECRET_ACCESS_KEY
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_SECRET_ACCESS_KEY::"
+            - Name: BOLD_SERVICES_AWS_ACCESS_KEY_ID
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_ACCESS_KEY_ID::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/boldbi
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: bold-etl
+          HealthCheck:
+            Command:
+              - "CMD-SHELL"
+              - "curl -f http://localhost:80/health-check || exit 1"
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+  BoldEtlService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - IdApiListenerRule
+      - IdpUmsListenerRule
+      - BiWebListenerRule
+      - BiApiListenerRule
+      - BiJobsListenerRule
+      - BiDesignerListenerRule
+      - BoldEtlListenerRule
+      - BiAiListenerRule
+      - BoldbiMcpServerListenerRule
+    Properties:
+      Cluster: !Ref EcsCluster
+      ServiceName: boldbi-bold-etl
+      TaskDefinition: !Ref BoldEtlTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+      LoadBalancers:
+        - ContainerName: bold-etl
+          ContainerPort: 80
+          TargetGroupArn: !Ref BoldEtlTargetGroup
+      HealthCheckGracePeriodSeconds: 120
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceNamespace.Arn
+        Services:
+          - PortName: bold-etl
+            DiscoveryName: bold-etl-service
+            ClientAliases:
+              - Port: 6009
+                DnsName: bold-etl-service
+
+  BiAiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: boldbi-bi-ai
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: bi-ai
+          Image: !Sub "syncfusion/bold-ai:${ImageTag}"
+          Cpu: 512
+          Memory: 1024
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8080
+              HostPort: 8080
+              Protocol: tcp
+              Name: bi-ai
+              AppProtocol: http
+          Environment:
+            - Name: BI_DESIGNER_HELPER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer/helper"
+            - Name: BI_DESIGNER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer"
+            - Name: BOLD_SERVICES_STORAGETYPE
+              Value: "3"
+            - Name: BI_JOBS_SERVICE_URL
+              Value: "http://bi-jobs-service:6006/bi/jobs"
+            - Name: BOLD_SERVICES_PV_USED
+              Value: "false"
+            - Name: BI_WEB_SERVICE_URL
+              Value: "http://bi-web-service:6004/bi"
+            - Name: BOLD_AI_SERVICE_URL
+              Value: "http://bold-ai-service:6010/aiservice"
+            - Name: APP_BASE_URL
+              Value: !Sub "https://${ApplicationDomain}"
+            - Name: BOLD_SERVICES_HOSTING_ENVIRONMENT
+              Value: "docker"
+            - Name: BI_API_SERVICE_URL
+              Value: "http://bi-api-service:6005/bi/api"
+            - Name: BOLD_SERVICES_AMAZON_BUCKET_NAME
+              Value: !Ref BucketName
+            - Name: ID_API_SERVICE_URL
+              Value: "http://id-api-service:6001/api"
+            - Name: BOLD_ETL_SERVICE_URL
+              Value: "http://bold-etl-service:6009"
+            - Name: BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME
+              Value: !Ref RootFolderName
+            - Name: DEPLOY_MODE
+              Value: "ecs_multi_container"
+            - Name: ID_WEB_SERVICE_URL
+              Value: "http://id-web-service:6000"
+            - Name: BOLD_ETL_BLAZOR_SERVICE_URL
+              Value: "http://bold-etl-service:6009/framework/blazor.server.js"
+            - Name: BOLD_SERVICES_AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: ID_UMS_SERVICE_URL
+              Value: "http://id-ums-service:6002/ums"
+            - Name: MCP_SERVICE_URL
+              Value: "http://bold-mcp-service:6011/mcp"
+          Secrets:
+            - Name: BOLD_SERVICES_AWS_SECRET_ACCESS_KEY
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_SECRET_ACCESS_KEY::"
+            - Name: BOLD_SERVICES_AWS_ACCESS_KEY_ID
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_ACCESS_KEY_ID::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/boldbi
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: bi-ai
+          HealthCheck:
+            Command:
+              - "CMD-SHELL"
+              - "curl -f http://localhost:8080/health-check || exit 1"
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+  BiAiService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - IdApiListenerRule
+      - IdpUmsListenerRule
+      - BiWebListenerRule
+      - BiApiListenerRule
+      - BiJobsListenerRule
+      - BiDesignerListenerRule
+      - BoldEtlListenerRule
+      - BiAiListenerRule
+      - BoldbiMcpServerListenerRule
+    Properties:
+      Cluster: !Ref EcsCluster
+      ServiceName: boldbi-bi-ai
+      TaskDefinition: !Ref BiAiTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+      LoadBalancers:
+        - ContainerName: bi-ai
+          ContainerPort: 8080
+          TargetGroupArn: !Ref BiAiTargetGroup
+      HealthCheckGracePeriodSeconds: 120
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceNamespace.Arn
+        Services:
+          - PortName: bi-ai
+            DiscoveryName: bold-ai-service
+            ClientAliases:
+              - Port: 6010
+                DnsName: bold-ai-service
+
+  BoldbiMcpServerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: boldbi-boldbi-mcp-server
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      ContainerDefinitions:
+        - Name: boldbi-mcp-server
+          Image: !Sub "syncfusion/boldbi-mcp-server:${ImageTag}"
+          Cpu: 512
+          Memory: 1024
+          Essential: true
+          PortMappings:
+            - ContainerPort: 80
+              HostPort: 80
+              Protocol: tcp
+              Name: boldbi-mcp-server
+              AppProtocol: http
+          Environment:
+            - Name: BI_DESIGNER_HELPER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer/helper"
+            - Name: BI_DESIGNER_SERVICE_URL
+              Value: "http://bi-dataservice-service:6007/bi/designer"
+            - Name: BOLD_SERVICES_STORAGETYPE
+              Value: "3"
+            - Name: BI_JOBS_SERVICE_URL
+              Value: "http://bi-jobs-service:6006/bi/jobs"
+            - Name: BOLD_SERVICES_PV_USED
+              Value: "false"
+            - Name: BI_WEB_SERVICE_URL
+              Value: "http://bi-web-service:6004/bi"
+            - Name: BOLD_AI_SERVICE_URL
+              Value: "http://bold-ai-service:6010/aiservice"
+            - Name: APP_BASE_URL
+              Value: !Sub "https://${ApplicationDomain}"
+            - Name: BOLD_SERVICES_HOSTING_ENVIRONMENT
+              Value: "docker"
+            - Name: BI_API_SERVICE_URL
+              Value: "http://bi-api-service:6005/bi/api"
+            - Name: BOLD_SERVICES_AMAZON_BUCKET_NAME
+              Value: !Ref BucketName
+            - Name: ID_API_SERVICE_URL
+              Value: "http://id-api-service:6001/api"
+            - Name: BOLD_ETL_SERVICE_URL
+              Value: "http://bold-etl-service:6009"
+            - Name: BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME
+              Value: !Ref RootFolderName
+            - Name: DEPLOY_MODE
+              Value: "ecs_multi_container"
+            - Name: ID_WEB_SERVICE_URL
+              Value: "http://id-web-service:6000"
+            - Name: BOLD_ETL_BLAZOR_SERVICE_URL
+              Value: "http://bold-etl-service:6009/framework/blazor.server.js"
+            - Name: BOLD_SERVICES_AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: ID_UMS_SERVICE_URL
+              Value: "http://id-ums-service:6002/ums"
+            - Name: MCP_SERVICE_URL
+              Value: "http://bold-mcp-service:6011/mcp"
+          Secrets:
+            - Name: BOLD_SERVICES_AWS_SECRET_ACCESS_KEY
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_SECRET_ACCESS_KEY::"
+            - Name: BOLD_SERVICES_AWS_ACCESS_KEY_ID
+              ValueFrom: !Sub "${SecretArn}:BOLD_SERVICES_AWS_ACCESS_KEY_ID::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/boldbi
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: boldbi-mcp-server
+          HealthCheck:
+            Command:
+              - "CMD-SHELL"
+              - "curl -f http://localhost:80/health-check || exit 1"
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+  BoldbiMcpServerService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HttpsListener
+      - IdApiListenerRule
+      - IdpUmsListenerRule
+      - BiWebListenerRule
+      - BiApiListenerRule
+      - BiJobsListenerRule
+      - BiDesignerListenerRule
+      - BoldEtlListenerRule
+      - BiAiListenerRule
+      - BoldbiMcpServerListenerRule
+    Properties:
+      Cluster: !Ref EcsCluster
+      ServiceName: boldbi-boldbi-mcp-server
+      TaskDefinition: !Ref BoldbiMcpServerTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+      LoadBalancers:
+        - ContainerName: boldbi-mcp-server
+          ContainerPort: 80
+          TargetGroupArn: !Ref BoldbiMcpServerTargetGroup
+      HealthCheckGracePeriodSeconds: 120
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceNamespace.Arn
+        Services:
+          - PortName: boldbi-mcp-server
+            DiscoveryName: bold-mcp-service
+            ClientAliases:
+              - Port: 6011
+                DnsName: bold-mcp-service
+
+Outputs:
+  AppUrl:
+    Description: Public address of Bold Reports
+    Value: !Sub "https://${ApplicationDomain}"
+  AlbDnsName:
+    Description: Point the DNS record for ApplicationDomain at this name
+    Value: !GetAtt Alb.DNSName
