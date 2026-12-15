@@ -1,0 +1,113 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Bold Reports platform: ECS cluster, Service Connect namespace, IAM roles, log group and security groups."
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: "VPC for the load balancer, ECS tasks and database access."
+  SecretArn:
+    Type: String
+    Description: "Secrets Manager secret ARN with keys BOLD_SERVICES_AWS_ACCESS_KEY_ID, BOLD_SERVICES_AWS_SECRET_ACCESS_KEY, BOLD_SERVICES_DB_PASSWORD and BOLD_SERVICES_USER_PASSWORD."
+
+Resources:
+  ServiceNamespace:
+    Type: AWS::ServiceDiscovery::HttpNamespace
+    Properties:
+      Name: boldbi
+      Description: Service Connect namespace for Bold Reports internal service names
+
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: boldbi
+      ServiceConnectDefaults:
+        Namespace: !GetAtt ServiceNamespace.Arn
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/boldbi
+      RetentionInDays: 30
+
+  EcsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-boldbi-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref SecretArn
+
+  EcsTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Bold Reports public load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  ServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Bold Reports ECS services
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  ServiceSelfIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ServiceSecurityGroup
+      IpProtocol: "-1"
+      SourceSecurityGroupId: !Ref ServiceSecurityGroup
+
+Outputs:
+  ClusterName:
+    Value: !Ref EcsCluster
+  NamespaceArn:
+    Value: !GetAtt ServiceNamespace.Arn
+  ExecutionRoleArn:
+    Value: !GetAtt EcsExecutionRole.Arn
+  TaskRoleArn:
+    Value: !GetAtt EcsTaskRole.Arn
+  AlbSecurityGroupId:
+    Value: !Ref AlbSecurityGroup
+  ServiceSecurityGroupId:
+    Value: !Ref ServiceSecurityGroup

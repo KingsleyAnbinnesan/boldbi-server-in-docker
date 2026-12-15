@@ -1,0 +1,119 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Bold Reports on ECS Fargate: master template that deploys the platform, load balancer and services stacks."
+
+Parameters:
+  TemplatesBaseUrl:
+    Type: String
+    Description: "S3 folder URL where platform.yaml, alb.yaml and services.yaml are stored."
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: "VPC for the load balancer, ECS tasks and database access."
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: "Two public subnets in different Availability Zones for the load balancer."
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: "Two private subnets in different Availability Zones for the ECS tasks."
+  CertificateArn:
+    Type: String
+    Description: "ARN of an ACM certificate in this region that covers ApplicationDomain."
+  ImageTag:
+    Type: String
+    Default: "17.3.14"
+    Description: "Bold Reports image tag used by every service."
+  ApplicationDomain:
+    Type: String
+    Description: "Public host name, for example reports.example.com (no https://)."
+  DesiredCount:
+    Type: Number
+    Default: 1
+    Description: "Number of tasks per service."
+  BucketName:
+    Type: String
+    Description: "S3 bucket used for Bold Reports storage."
+  RootFolderName:
+    Type: String
+    Description: "Root folder name inside the S3 bucket."
+  DbType:
+    Type: String
+    Description: "Database engine."
+    AllowedValues: ["postgresql", "mysql", "mssql"]
+  DbHost:
+    Type: String
+    Description: "Database host name or endpoint."
+  DbPort:
+    Type: String
+    Description: "Database port, for example 5432 for PostgreSQL."
+  DbName:
+    Type: String
+    Description: "Database name for Bold Reports data."
+  DbUser:
+    Type: String
+    Description: "Database user name."
+  DbMaintenanceDb:
+    Type: String
+    Description: "Maintenance database name (PostgreSQL)."
+  UserEmail:
+    Type: String
+    Description: "Email address of the first Bold Reports administrator."
+  SecretArn:
+    Type: String
+    Description: "Secrets Manager secret ARN with keys BOLD_SERVICES_AWS_ACCESS_KEY_ID, BOLD_SERVICES_AWS_SECRET_ACCESS_KEY, BOLD_SERVICES_DB_PASSWORD and BOLD_SERVICES_USER_PASSWORD."
+
+Resources:
+  PlatformStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "${TemplatesBaseUrl}/platform.yaml"
+      Parameters:
+        VpcId: !Ref VpcId
+        SecretArn: !Ref SecretArn
+  AlbStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "${TemplatesBaseUrl}/alb.yaml"
+      Parameters:
+        VpcId: !Ref VpcId
+        PublicSubnetIds: !Ref PublicSubnetIds
+        CertificateArn: !Ref CertificateArn
+        AlbSecurityGroupId: !GetAtt PlatformStack.Outputs.AlbSecurityGroupId
+  ServicesStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "${TemplatesBaseUrl}/services.yaml"
+      Parameters:
+        ClusterName: !GetAtt PlatformStack.Outputs.ClusterName
+        NamespaceArn: !GetAtt PlatformStack.Outputs.NamespaceArn
+        ExecutionRoleArn: !GetAtt PlatformStack.Outputs.ExecutionRoleArn
+        TaskRoleArn: !GetAtt PlatformStack.Outputs.TaskRoleArn
+        ServiceSecurityGroupId: !GetAtt PlatformStack.Outputs.ServiceSecurityGroupId
+        PrivateSubnetIds: !Ref PrivateSubnetIds
+        ImageTag: !Ref ImageTag
+        ApplicationDomain: !Ref ApplicationDomain
+        DesiredCount: !Ref DesiredCount
+        BucketName: !Ref BucketName
+        RootFolderName: !Ref RootFolderName
+        DbType: !Ref DbType
+        DbHost: !Ref DbHost
+        DbPort: !Ref DbPort
+        DbName: !Ref DbName
+        DbUser: !Ref DbUser
+        DbMaintenanceDb: !Ref DbMaintenanceDb
+        UserEmail: !Ref UserEmail
+        SecretArn: !Ref SecretArn
+        IdpWebTargetGroupArn: !GetAtt AlbStack.Outputs.IdpWebTargetGroupArn
+        IdApiTargetGroupArn: !GetAtt AlbStack.Outputs.IdApiTargetGroupArn
+        IdpUmsTargetGroupArn: !GetAtt AlbStack.Outputs.IdpUmsTargetGroupArn
+        BiWebTargetGroupArn: !GetAtt AlbStack.Outputs.BiWebTargetGroupArn
+        BiApiTargetGroupArn: !GetAtt AlbStack.Outputs.BiApiTargetGroupArn
+        BiJobsTargetGroupArn: !GetAtt AlbStack.Outputs.BiJobsTargetGroupArn
+        BiDesignerTargetGroupArn: !GetAtt AlbStack.Outputs.BiDesignerTargetGroupArn
+        BoldEtlTargetGroupArn: !GetAtt AlbStack.Outputs.BoldEtlTargetGroupArn
+        BiAiTargetGroupArn: !GetAtt AlbStack.Outputs.BiAiTargetGroupArn
+        BoldbiMcpServerTargetGroupArn: !GetAtt AlbStack.Outputs.BoldbiMcpServerTargetGroupArn
+Outputs:
+  AppUrl:
+    Value: !Sub "https://${ApplicationDomain}"
+  AlbDnsName:
+    Description: Point the DNS record for ApplicationDomain at this name
+    Value: !GetAtt AlbStack.Outputs.AlbDnsName
